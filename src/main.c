@@ -656,10 +656,9 @@ void compile_project(const CompileOptions *restrict opts) {
           const char *abs_path =
               resolve_module_path(&arena, mod->abs_path, clean_rel);
           if (abs_path) {
-            atomic_fetch_add(in_flight, 1);
-            wl_push(wl, abs_path);
+            wl_push(&pending, abs_path);
           } else {
-            sem_report(sem, DIAG_ERROR, stmt->as.use_stmt.path,
+            sem_report(&sem, DIAG_ERROR, stmt->as.use_stmt.path,
                        "Module not found: %.*s", (int)path_len,
                        stmt->as.use_stmt.path.start);
           }
