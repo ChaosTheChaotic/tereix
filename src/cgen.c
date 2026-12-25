@@ -541,8 +541,17 @@ VisitResult gen_enter(AstVisitor *v, AstNode *n) {
         Token method = member_node->as.member.name;
         DataType base_eval = base->eval_type;
         Token base_type = base_eval.name;
-        if (base_type.len == 0)
+        if (!base_type.start || base_type.len == 0)
           base_type = member_node->as.member.type;
+        if (!base_type.start || base_type.len == 0 || !method.start ||
+            method.len == 0) {
+          fprintf(stderr,
+                  "Internal error: unresolved receiver type for method "
+                  "'%.*s' (type len=%u, start=%p). Stale AST cache?\n",
+                  (int)method.len, method.start ? method.start : "?",
+                  (unsigned)base_type.len, (void *)base_type.start);
+          return VISIT_ABORT;
+        }
 
         size_t mangled_len = base_type.len + 1 + method.len;
         char *mangled = arena_alloc(ctx->arena, mangled_len + 1);

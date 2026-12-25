@@ -16,11 +16,12 @@ typedef struct {
 } ByteBuffer;
 
 bool buf_append(ByteBuffer *buf, const void *data, size_t len) {
+  if (len == 0)
+    return true;
   if (buf->size + len > buf->cap) {
     size_t new_cap = (buf->cap == 0) ? 4096 : buf->cap;
     while (buf->size + len > new_cap)
       new_cap *= 2;
-
     uint8_t *new_data = realloc(buf->data, new_cap);
     if (!new_data) {
       fprintf(stderr,
@@ -64,15 +65,21 @@ typedef struct {
 // Gathers nodes in DFS order
 VisitResult gather_enter(AstVisitor *visitor, AstNode *n) {
   GatherCtx *ctx = (GatherCtx *)visitor->user_data;
-
   // Add to map, preventing duplicates
   if (!ptrmap_put(ctx->map, n, ctx->tail)) {
     return VISIT_CONTINUE;
   }
-
   if (ctx->tail >= ctx->q_cap) {
-    ctx->q_cap *= 2;
-    ctx->queue = realloc(ctx->queue, ctx->q_cap * sizeof(AstNode *));
+    uint32_t new_cap = ctx->q_cap * 2;
+    AstNode **new_queue =
+        realloc(ctx->queue, (size_t)new_cap * sizeof(AstNode *));
+    if (!new_queue) {
+      if (visitor->panic_env)
+        longjmp(*visitor->panic_env, 1);
+      return VISIT_ABORT;
+    }
+    ctx->queue = new_queue;
+    ctx->q_cap = new_cap;
   }
   ctx->queue[ctx->tail++] = n;
 
@@ -83,7 +90,6 @@ VisitResult gather_enter(AstVisitor *visitor, AstNode *n) {
         ast_traverse(visitor, n->eval_type.dim_sizes[d]);
     }
   }
-
   DataType *dt2 = get_node_datatype(n);
   if (dt2 && dt2->array_dimens > 0 && dt2->dim_sizes) {
     for (uint32_t d = 0; d < dt2->array_dimens; d++) {
@@ -91,8 +97,20 @@ VisitResult gather_enter(AstVisitor *visitor, AstNode *n) {
         ast_traverse(visitor, dt2->dim_sizes[d]);
     }
   }
-
   return VISIT_CONTINUE;
+}
+
+// Kept in its own frame so locals of the caller are not clobbered by longjmp
+static bool gather_nodes(AstNode *root, GatherCtx *ctx) {
+  AstVisitor visitor = {0};
+  visitor.user_data = ctx;
+  visitor.enter_node = gather_enter;
+  jmp_buf panic_env;
+  visitor.panic_env = &panic_env;
+  if (setjmp(panic_env) != 0)
+    return false;
+  ast_traverse(&visitor, root);
+  return true;
 }
 
 #define TAG_MASK 0xFFF0000000000000ULL
@@ -100,6 +118,175 @@ VisitResult gather_enter(AstVisitor *visitor, AstNode *n) {
 #define TAG_TOK 0x70B0000000000000ULL
 #define TAG_KWD 0x5DD0000000000000ULL
 #define TAG_NUL 0x1D10000000000000ULL
+#define TAG_STR 0x57B0000000000000ULL // index into the serialized string table
+
+#define CACHE_MAGIC_RAW 0x554E4341u
+#define CACHE_MAGIC_ZSTD 0x5A4D4341u
+
+typedef struct {
+  const char *ptr;
+  uint32_t len;
+  uint32_t idx;
+} StrTabEntry;
+
+typedef struct {
+  StrTabEntry *entries;
+  size_t cap;
+  uint32_t count;
+  ByteBuffer *buf;
+} StrTab;
+
+static inline uint64_t strtab_hash(const char *p, uint32_t len) {
+  uint64_t h = 1469598103934665603ULL;
+  h ^= (uint64_t)(uintptr_t)p;
+  h *= 1099511628211ULL;
+  h ^= (uint64_t)len;
+  h *= 1099511628211ULL;
+  return h;
+}
+
+static bool strtab_init(StrTab *st, ByteBuffer *buf) {
+  st->cap = 1024;
+  st->count = 0;
+  st->buf = buf;
+  st->entries = calloc(st->cap, sizeof(StrTabEntry));
+  return st->entries != NULL;
+}
+
+static bool strtab_grow(StrTab *st) {
+  size_t new_cap = st->cap * 2;
+  StrTabEntry *ne = calloc(new_cap, sizeof(StrTabEntry));
+  if (!ne)
+    return false;
+  size_t mask = new_cap - 1;
+  for (size_t i = 0; i < st->cap; i++) {
+    StrTabEntry e = st->entries[i];
+    if (!e.ptr)
+      continue;
+    size_t slot = (size_t)(strtab_hash(e.ptr, e.len) & mask);
+    while (ne[slot].ptr)
+      slot = (slot + 1) & mask;
+    ne[slot] = e;
+  }
+  free(st->entries);
+  st->entries = ne;
+  st->cap = new_cap;
+  return true;
+}
+
+static uint32_t strtab_intern(StrTab *st, const char *s, uint32_t len) {
+  if ((st->count + 1) * 10 >= st->cap * 7) {
+    if (!strtab_grow(st))
+      return UINT32_MAX;
+  }
+  size_t mask = st->cap - 1;
+  size_t slot = (size_t)(strtab_hash(s, len) & mask);
+  while (st->entries[slot].ptr) {
+    if (st->entries[slot].ptr == s && st->entries[slot].len == len)
+      return st->entries[slot].idx;
+    slot = (slot + 1) & mask;
+  }
+  uint32_t idx = st->count;
+  if (!buf_append(st->buf, &len, sizeof(uint32_t)))
+    return UINT32_MAX;
+  if (!buf_append(st->buf, s, len))
+    return UINT32_MAX;
+  st->entries[slot].ptr = s;
+  st->entries[slot].len = len;
+  st->entries[slot].idx = idx;
+  st->count++;
+  return idx;
+}
+
+// Copy out any token string that is NOT backed by this modules source
+static bool tag_token(Token *t, StrTab *st, const char *source_base,
+                      size_t source_len) {
+  const char *s = t->start;
+  if (!s || t->len == 0 || t->len > (1u << 24))
+    return true;
+  if (source_base && s >= source_base && s <= source_base + source_len)
+    return true; // handled by TAG_TOK in the raw scan
+  for (size_t k = 0; k < typelistlen; k++)
+    if (s == typelist[k])
+      return true; // handled by TAG_KWD
+  uint32_t idx = strtab_intern(st, s, t->len);
+  if (idx == UINT32_MAX)
+    return false;
+  t->start = (const char *)(uintptr_t)(TAG_STR | (uint64_t)idx);
+  return true;
+}
+
+// NOTE: if adding a new Token field to AstNode, add it here too
+static bool tag_node_strings(AstNode *n, StrTab *st, const char *source_base,
+                             size_t source_len) {
+  Token *toks[8];
+  size_t c = 0;
+  toks[c++] = &n->eval_type.name;
+  DataType *dt = get_node_datatype(n);
+  if (dt)
+    toks[c++] = &dt->name;
+
+  switch (n->type) {
+  case AST_FUNC:
+    toks[c++] = &n->as.func_def.fn_name;
+    break;
+  case AST_PARAM:
+    toks[c++] = &n->as.fn_param.id;
+    break;
+  case AST_VAR_DECL:
+    toks[c++] = &n->as.var_decl.id;
+    break;
+  case AST_BINOP:
+    toks[c++] = &n->as.binop.op;
+    break;
+  case AST_UOP:
+  case AST_ADDR_OF:
+  case AST_DEREF:
+    toks[c++] = &n->as.unop.op;
+    break;
+  case AST_IDENTIF:
+    toks[c++] = &n->as.identif.val;
+    break;
+  case AST_NUM_LIT:
+    toks[c++] = &n->as.num_lit.val;
+    break;
+  case AST_CHAR_LIT:
+    toks[c++] = &n->as.char_lit.val;
+    break;
+  case AST_STR_LIT:
+    toks[c++] = &n->as.str_lit.val;
+    break;
+  case AST_BOOL_LIT:
+    toks[c++] = &n->as.bool_lit.val;
+    break;
+  case AST_MEMBER:
+    toks[c++] = &n->as.member.name;
+    toks[c++] = &n->as.member.type;
+    break;
+  case AST_STRUCT:
+    toks[c++] = &n->as.struct_def.structn;
+    break;
+  case AST_UNION:
+    toks[c++] = &n->as.union_def.unionn;
+    break;
+  case AST_ENUM:
+    toks[c++] = &n->as.enum_def.enumn;
+    break;
+  case AST_ENUM_MEMBER:
+    toks[c++] = &n->as.enum_member.name;
+    break;
+  case AST_USE:
+    toks[c++] = &n->as.use_stmt.path;
+    toks[c++] = &n->as.use_stmt.alias;
+    break;
+  default:
+    break;
+  }
+  for (size_t i = 0; i < c; i++)
+    if (!tag_token(toks[i], st, source_base, source_len))
+      return false;
+  return true;
+}
 
 void cache_write_ast(const char *cache_path, AstNode *root,
                      const char *source_base, uint64_t content_hash) {
@@ -111,42 +298,41 @@ void cache_write_ast(const char *cache_path, AstNode *root,
 
   GatherCtx ctx = {0};
   ctx.q_cap = 1024;
-  ctx.queue = malloc(ctx.q_cap * sizeof(AstNode *));
+  ctx.queue = malloc((size_t)ctx.q_cap * sizeof(AstNode *));
   ctx.map = &map;
-
-  AstVisitor visitor = {0};
-  visitor.user_data = &ctx;
-  visitor.enter_node = gather_enter;
-  jmp_buf panic_env;
-  visitor.panic_env = &panic_env;
-
-  if (setjmp(panic_env) == 0) {
-    ast_traverse(&visitor, root);
-  } else {
+  if (!ctx.queue) {
+    free(map.entries);
+    return;
+  }
+  if (!gather_nodes(root, &ctx)) {
     fprintf(stderr, "OOM encountered during cache write gathering\n");
     free(ctx.queue);
     free(map.entries);
     return;
   }
 
+  ByteBuffer node_buf = {0};
+  ByteBuffer str_buf = {0};
   ByteBuffer out_buf = {0};
-  uint32_t node_count = ctx.tail;
-  if (!buf_append(&out_buf, &node_count, sizeof(uint32_t))) {
-    free(ctx.queue);
-    free(map.entries);
-    return;
-  }
+  StrTab st = {0};
+  bool ok = strtab_init(&st, &str_buf);
 
+  uint32_t node_count = ctx.tail;
   size_t source_len = source_base ? strlen(source_base) : 0;
 
-  for (uint32_t i = 0; i < node_count; i++) {
+  for (uint32_t i = 0; ok && i < node_count; i++) {
     AstNode flat = *ctx.queue[i];
 
-    // Isolate dynamic array sizes
+    // Save every string that the raw scan below would destroy
+    if (!tag_node_strings(&flat, &st, source_base, source_len)) {
+      ok = false;
+      break;
+    }
+
+    // Isolate dynamic array sizes (written as index lists after the node)
     AstNode **dim1 = flat.eval_type.dim_sizes;
     uint32_t len1 = flat.eval_type.array_dimens;
     flat.eval_type.dim_sizes = NULL;
-
     AstNode **dim2 = NULL;
     uint32_t len2 = 0;
     DataType *dt2 = get_node_datatype(&flat);
@@ -156,31 +342,40 @@ void cache_write_ast(const char *cache_path, AstNode *root,
       dt2->dim_sizes = NULL;
     }
 
-    // Taget ptr scan
+    // res_sm is a runtime only symbol pointer, never a string
+    size_t skip_slot = SIZE_MAX;
+    if (flat.type == AST_IDENTIF)
+      skip_slot = (size_t)((char *)&flat.as.identif.res_sm - (char *)&flat) /
+                  sizeof(void *);
+
+    // Tagged pointer scan
     void **ptrs = (void **)&flat;
     size_t num_ptrs = sizeof(AstNode) / sizeof(void *);
     for (size_t p = 0; p < num_ptrs; p++) {
       void *val = ptrs[p];
       if (!val)
         continue;
+      uint64_t raw = (uint64_t)(uintptr_t)val;
+      uint64_t tag = raw & TAG_MASK;
+      if (tag == TAG_AST || tag == TAG_TOK || tag == TAG_KWD ||
+          tag == TAG_NUL || tag == TAG_STR)
+        continue; // already encoded, do not clobber
 
       uint32_t idx = ptrmap_get(&map, val);
       if (idx != UINT32_MAX) {
-        ptrs[p] = (void *)(TAG_AST | idx);
+        ptrs[p] = (void *)(uintptr_t)(TAG_AST | (uint64_t)idx);
         continue;
       }
-
       if (source_base && (const char *)val >= source_base &&
           (const char *)val <= source_base + source_len) {
         uint32_t offset = (uint32_t)((const char *)val - source_base);
-        ptrs[p] = (void *)(TAG_TOK | offset);
+        ptrs[p] = (void *)(uintptr_t)(TAG_TOK | (uint64_t)offset);
         continue;
       }
-
       bool is_kw = false;
       for (size_t k = 0; k < typelistlen; k++) {
         if ((const char *)val == typelist[k]) {
-          ptrs[p] = (void *)(TAG_KWD | k);
+          ptrs[p] = (void *)(uintptr_t)(TAG_KWD | (uint64_t)k);
           is_kw = true;
           break;
         }
@@ -188,80 +383,109 @@ void cache_write_ast(const char *cache_path, AstNode *root,
       if (is_kw)
         continue;
 
-      // If it's larger than 0x000000FFFFFFFFFFULL, it's an unresolved heap
-      // pointer (like generated metadata tokens). Nullify to prevent dangling
-      // pointers.
-      if ((uintptr_t)val > 0x000000FFFFFFFFFFULL) {
-        ptrs[p] = (void *)TAG_NUL;
+      // A leftover pointer followed by a plausible Token
+      // header is a string field we forgot to enumerate. Save it.
+      if (p != skip_slot && p + 2 < num_ptrs &&
+          (uintptr_t)val > 0x000000FFFFFFFFFFULL) {
+        uint64_t hdr = (uint64_t)(uintptr_t)ptrs[p + 1];
+        uint64_t loc = (uint64_t)(uintptr_t)ptrs[p + 2];
+        uint32_t slen = (uint32_t)(hdr & 0xFFFFFFFFu);
+        uint32_t stype = (uint32_t)(hdr >> 32);
+        uint32_t line = (uint32_t)(loc & 0xFFFFFFFFu);
+        uint32_t col = (uint32_t)(loc >> 32);
+        if (slen > 0 && slen <= 65536 && stype < 512 && line < (1u << 24) &&
+            col < (1u << 24)) {
+          uint32_t sidx = strtab_intern(&st, (const char *)val, slen);
+          if (sidx == UINT32_MAX) {
+            ok = false;
+            break;
+          }
+          ptrs[p] = (void *)(uintptr_t)(TAG_STR | (uint64_t)sidx);
+          continue;
+        }
       }
+
+      // Runtime only ptr. Rebuilt later
+      if ((uintptr_t)val > 0x000000FFFFFFFFFFULL)
+        ptrs[p] = (void *)(uintptr_t)TAG_NUL;
     }
 
-    if (!buf_append(&out_buf, &flat, sizeof(AstNode))) {
-      free(ctx.queue);
-      free(map.entries);
-      free(out_buf.data);
-      return;
+    if (!ok)
+      break;
+    if (!buf_append(&node_buf, &flat, sizeof(AstNode))) {
+      ok = false;
+      break;
     }
-
-    // Write dim indices
-    if (len1 > 0) {
-      for (uint32_t d = 0; d < len1; d++) {
-        uint32_t idx =
-            (dim1 && dim1[d]) ? ptrmap_get(&map, dim1[d]) : UINT32_MAX;
-        if (!buf_append(&out_buf, &idx, sizeof(uint32_t)))
-          return;
-      }
+    for (uint32_t d = 0; ok && d < len1; d++) {
+      uint32_t idx = (dim1 && dim1[d]) ? ptrmap_get(&map, dim1[d]) : UINT32_MAX;
+      if (!buf_append(&node_buf, &idx, sizeof(uint32_t)))
+        ok = false;
     }
-    if (len2 > 0) {
-      for (uint32_t d = 0; d < len2; d++) {
-        uint32_t idx =
-            (dim2 && dim2[d]) ? ptrmap_get(&map, dim2[d]) : UINT32_MAX;
-        if (!buf_append(&out_buf, &idx, sizeof(uint32_t)))
-          return;
-      }
+    for (uint32_t d = 0; ok && d < len2; d++) {
+      uint32_t idx = (dim2 && dim2[d]) ? ptrmap_get(&map, dim2[d]) : UINT32_MAX;
+      if (!buf_append(&node_buf, &idx, sizeof(uint32_t)))
+        ok = false;
     }
   }
 
-  FILE *fp = fopen(cache_path, "wb");
-  if (!fp) {
-    free(ctx.queue);
-    free(map.entries);
+  if (ok) {
+    uint32_t str_count = st.count;
+    ok = buf_append(&out_buf, &node_count, sizeof(uint32_t)) &&
+         buf_append(&out_buf, &str_count, sizeof(uint32_t)) &&
+         buf_append(&out_buf, str_buf.data, str_buf.size) &&
+         buf_append(&out_buf, node_buf.data, node_buf.size);
+  }
+
+  free(st.entries);
+  free(str_buf.data);
+  free(node_buf.data);
+  free(ctx.queue);
+  free(map.entries);
+
+  if (!ok) {
+    fprintf(stderr, "Serialization Error: could not build AST cache image.\n");
     free(out_buf.data);
     return;
   }
 
+  FILE *fp = fopen(cache_path, "wb");
+  if (!fp) {
+    free(out_buf.data);
+    return;
+  }
   fwrite(&content_hash, sizeof(uint64_t), 1, fp);
-
+  bool wrote = false;
 #ifdef ENABLE_AST_COMPRESSION
   size_t cBuffSize = ZSTD_compressBound(out_buf.size);
   void *cBuff = malloc(cBuffSize);
-  size_t cSize = ZSTD_compress(cBuff, cBuffSize, out_buf.data, out_buf.size, 1);
-
-  if (!ZSTD_isError(cSize)) {
-    uint32_t magic = 0x5A4D4341;
-    uint64_t uncomp_size = out_buf.size;
-    fwrite(&magic, sizeof(uint32_t), 1, fp);
-    fwrite(&uncomp_size, sizeof(uint64_t), 1, fp);
-    fwrite(cBuff, 1, cSize, fp);
-  } else {
-    printf("ZSTD Compression failed!\n");
+  if (cBuff) {
+    size_t cSize =
+        ZSTD_compress(cBuff, cBuffSize, out_buf.data, out_buf.size, 1);
+    if (!ZSTD_isError(cSize)) {
+      uint32_t magic = CACHE_MAGIC_ZSTD;
+      uint64_t uncomp_size = out_buf.size;
+      fwrite(&magic, sizeof(uint32_t), 1, fp);
+      fwrite(&uncomp_size, sizeof(uint64_t), 1, fp);
+      fwrite(cBuff, 1, cSize, fp);
+      wrote = true;
+    } else {
+      fprintf(stderr, "ZSTD Compression failed, falling back to raw.\n");
+    }
+    free(cBuff);
   }
-  free(cBuff);
-#else
-  uint32_t magic = 0x554E4341;
-  fwrite(&magic, sizeof(uint32_t), 1, fp);
-  fwrite(out_buf.data, 1, out_buf.size, fp);
 #endif
-
+  if (!wrote) {
+    uint32_t magic = CACHE_MAGIC_RAW;
+    fwrite(&magic, sizeof(uint32_t), 1, fp);
+    fwrite(out_buf.data, 1, out_buf.size, fp);
+  }
   fclose(fp);
   free(out_buf.data);
-  free(ctx.queue);
-  free(map.entries);
 }
 
 static inline bool read_mem(void *dest, size_t size, const void *buffer,
                             size_t buf_size, size_t *offset) {
-  if (*offset + size > buf_size) {
+  if (size > buf_size || *offset > buf_size - size) {
     fprintf(stderr,
             "Cache read: buffer over-read at offset %zu, size %zu, "
             "buffer size %zu\n",
@@ -275,131 +499,168 @@ static inline bool read_mem(void *dest, size_t size, const void *buffer,
 
 AstNode *cache_read_ast(Arena *arena, const char *cache_path,
                         const char *source_base, size_t skip_bytes) {
-  FILE *fp = fopen(cache_path, "rb");
+  FILE *fp = NULL;
+  void *read_buffer = NULL;
+  void *comp_buf = NULL;
+  size_t buf_size = 0, read_offset = 0;
+  size_t source_len = source_base ? strlen(source_base) : 0;
+  uint32_t magic = 0, node_count = 0, str_count = 0;
+  char **strings = NULL;
+  AstNode *nodes = NULL;
+  long data_start = 0, file_end = 0;
+
+  fp = fopen(cache_path, "rb");
   if (!fp)
     return NULL;
-
-  if (skip_bytes > 0 && fseek(fp, skip_bytes, SEEK_SET) != 0) {
-    fclose(fp);
-    return NULL;
-  }
-
-  uint32_t magic;
-  if (fread(&magic, sizeof(uint32_t), 1, fp) != 1) {
-    fclose(fp);
-    return NULL;
-  }
-
-  if (magic != 0x5A4D4341 && magic != 0x554E4341) {
+  if (skip_bytes > 0 && fseek(fp, (long)skip_bytes, SEEK_SET) != 0)
+    goto fail;
+  if (fread(&magic, sizeof(uint32_t), 1, fp) != 1)
+    goto fail;
+  if (magic != CACHE_MAGIC_RAW && magic != CACHE_MAGIC_ZSTD) {
     fprintf(stderr, "Error reading ast: invalid magic 0x%08X\n", magic);
-    fclose(fp);
-    return NULL;
+    goto fail;
   }
 
-  void *read_buffer = NULL;
-  size_t read_offset = 0;
-  size_t buf_size = 0;
-
-  if (magic == 0x5A4D4341) {
+  if (magic == CACHE_MAGIC_ZSTD) {
 #ifdef ENABLE_AST_COMPRESSION
-    uint64_t uncomp_size;
-    if (fread(&uncomp_size, sizeof(uint64_t), 1, fp) != 1) {
-      fclose(fp);
-      return NULL;
-    }
-    long data_start = ftell(fp);
-    fseek(fp, 0, SEEK_END);
-    long comp_size = ftell(fp) - data_start;
-    fseek(fp, data_start, SEEK_SET);
-
-    void *comp_buf = malloc(comp_size);
-    if (fread(comp_buf, 1, comp_size, fp) != (unsigned long)comp_size) {
-      free(comp_buf);
-      fclose(fp);
-      return NULL;
-    }
+    uint64_t uncomp_size = 0;
+    size_t comp_size = 0;
+    if (fread(&uncomp_size, sizeof(uint64_t), 1, fp) != 1)
+      goto fail;
+    if (uncomp_size == 0 || uncomp_size > (1ULL << 32))
+      goto fail;
+    data_start = ftell(fp);
+    if (data_start < 0)
+      goto fail;
+    if (fseek(fp, 0, SEEK_END) != 0)
+      goto fail;
+    file_end = ftell(fp);
+    if (file_end < data_start)
+      goto fail;
+    comp_size = (size_t)(file_end - data_start);
+    if (fseek(fp, data_start, SEEK_SET) != 0)
+      goto fail;
+    comp_buf = malloc(comp_size ? comp_size : 1);
+    if (!comp_buf)
+      goto fail;
+    if (fread(comp_buf, 1, comp_size, fp) != comp_size)
+      goto fail;
     fclose(fp);
-
-    read_buffer = malloc(uncomp_size);
-    size_t dSize =
-        ZSTD_decompress(read_buffer, uncomp_size, comp_buf, comp_size);
+    fp = NULL;
+    buf_size = (size_t)uncomp_size;
+    read_buffer = malloc(buf_size);
+    if (!read_buffer)
+      goto fail;
+    size_t dSize = ZSTD_decompress(read_buffer, buf_size, comp_buf, comp_size);
     free(comp_buf);
-
-    if (ZSTD_isError(dSize)) {
-      free(read_buffer);
-      return NULL;
-    }
-    buf_size = uncomp_size;
+    comp_buf = NULL;
+    if (ZSTD_isError(dSize) || dSize != buf_size)
+      goto fail;
 #else
     fprintf(stderr,
             "Error: Cache is compressed but ENABLE_AST_COMPRESSION is off.\n");
-    fclose(fp);
-    return NULL;
+    goto fail;
 #endif
-  } else if (magic == 0x554E4341) {
-    long data_start = ftell(fp);
-    fseek(fp, 0, SEEK_END);
-    long data_size = ftell(fp) - data_start;
-    fseek(fp, data_start, SEEK_SET);
-
-    read_buffer = malloc(data_size);
-    if (fread(read_buffer, 1, data_size, fp) != (size_t)data_size) {
-      free(read_buffer);
-      fclose(fp);
-      return NULL;
-    }
-    buf_size = data_size;
+  } else {
+    data_start = ftell(fp);
+    if (data_start < 0)
+      goto fail;
+    if (fseek(fp, 0, SEEK_END) != 0)
+      goto fail;
+    file_end = ftell(fp);
+    if (file_end < data_start)
+      goto fail;
+    buf_size = (size_t)(file_end - data_start);
+    if (fseek(fp, data_start, SEEK_SET) != 0)
+      goto fail;
+    read_buffer = malloc(buf_size ? buf_size : 1);
+    if (!read_buffer)
+      goto fail;
+    if (fread(read_buffer, 1, buf_size, fp) != buf_size)
+      goto fail;
     fclose(fp);
+    fp = NULL;
   }
 
-  uint32_t node_count = 0;
   if (!read_mem(&node_count, sizeof(uint32_t), read_buffer, buf_size,
-                &read_offset)) {
-    free(read_buffer);
-    return NULL;
-  }
-  if (node_count == 0) {
-    free(read_buffer);
-    return NULL;
+                &read_offset))
+    goto fail;
+  if (!read_mem(&str_count, sizeof(uint32_t), read_buffer, buf_size,
+                &read_offset))
+    goto fail;
+  if (node_count == 0 || (size_t)node_count > buf_size / sizeof(AstNode))
+    goto fail;
+
+  // Restore the string table into the arena (NUL terminated for safety)
+  if (str_count > 0) {
+    if ((size_t)str_count > buf_size / sizeof(uint32_t))
+      goto fail;
+    strings = arena_alloc(arena, (size_t)str_count * sizeof(char *));
+    if (!strings)
+      goto fail;
+    for (uint32_t i = 0; i < str_count; i++) {
+      uint32_t slen = 0;
+      if (!read_mem(&slen, sizeof(uint32_t), read_buffer, buf_size,
+                    &read_offset))
+        goto fail;
+      if ((size_t)slen > buf_size - read_offset)
+        goto fail;
+      char *s = arena_alloc(arena, (size_t)slen + 1);
+      if (!s)
+        goto fail;
+      if (!read_mem(s, slen, read_buffer, buf_size, &read_offset))
+        goto fail;
+      s[slen] = '\0';
+      strings[i] = s;
+    }
   }
 
-  AstNode *nodes = arena_alloc(arena, node_count * sizeof(AstNode));
+  nodes = arena_alloc(arena, (size_t)node_count * sizeof(AstNode));
+  if (!nodes)
+    goto fail;
+  memset(nodes, 0, (size_t)node_count * sizeof(AstNode));
 
-  // Read nodes and their dimension sizes
   for (uint32_t i = 0; i < node_count; i++) {
     if (!read_mem(&nodes[i], sizeof(AstNode), read_buffer, buf_size,
-                  &read_offset)) {
-      free(read_buffer);
-      return NULL;
-    }
+                  &read_offset))
+      goto fail;
 
-    if (nodes[i].eval_type.array_dimens > 0) {
-      nodes[i].eval_type.dim_sizes = arena_alloc(
-          arena, nodes[i].eval_type.array_dimens * sizeof(AstNode *));
-      for (uint32_t d = 0; d < nodes[i].eval_type.array_dimens; d++) {
-        uint32_t idx;
+    uint32_t dims = nodes[i].eval_type.array_dimens;
+    nodes[i].eval_type.dim_sizes = NULL;
+    if (dims > 0) {
+      if (dims > 4096)
+        goto fail;
+      nodes[i].eval_type.dim_sizes =
+          arena_alloc(arena, (size_t)dims * sizeof(AstNode *));
+      if (!nodes[i].eval_type.dim_sizes)
+        goto fail;
+      for (uint32_t d = 0; d < dims; d++) {
+        uint32_t idx = UINT32_MAX;
         if (!read_mem(&idx, sizeof(uint32_t), read_buffer, buf_size,
-                      &read_offset)) {
-          free(read_buffer);
-          return NULL;
-        }
+                      &read_offset))
+          goto fail;
         nodes[i].eval_type.dim_sizes[d] =
-            (idx != UINT32_MAX) ? &nodes[idx] : NULL;
+            (idx < node_count) ? &nodes[idx] : NULL;
       }
     }
 
     DataType *dt2 = get_node_datatype(&nodes[i]);
-    if (dt2 && dt2->array_dimens > 0) {
-      dt2->dim_sizes =
-          arena_alloc(arena, dt2->array_dimens * sizeof(AstNode *));
-      for (uint32_t d = 0; d < dt2->array_dimens; d++) {
-        uint32_t idx;
-        if (!read_mem(&idx, sizeof(uint32_t), read_buffer, buf_size,
-                      &read_offset)) {
-          free(read_buffer);
-          return NULL;
+    if (dt2) {
+      uint32_t dims2 = dt2->array_dimens;
+      dt2->dim_sizes = NULL;
+      if (dims2 > 0) {
+        if (dims2 > 4096)
+          goto fail;
+        dt2->dim_sizes = arena_alloc(arena, (size_t)dims2 * sizeof(AstNode *));
+        if (!dt2->dim_sizes)
+          goto fail;
+        for (uint32_t d = 0; d < dims2; d++) {
+          uint32_t idx = UINT32_MAX;
+          if (!read_mem(&idx, sizeof(uint32_t), read_buffer, buf_size,
+                        &read_offset))
+            goto fail;
+          dt2->dim_sizes[d] = (idx < node_count) ? &nodes[idx] : NULL;
         }
-        dt2->dim_sizes[d] = (idx != UINT32_MAX) ? &nodes[idx] : NULL;
       }
     }
   }
@@ -409,26 +670,28 @@ AstNode *cache_read_ast(Arena *arena, const char *cache_path,
     AstNode *n = &nodes[i];
     void **ptrs = (void **)n;
     size_t num_ptrs = sizeof(AstNode) / sizeof(void *);
-
     for (size_t p = 0; p < num_ptrs; p++) {
-      uint64_t val = (uint64_t)ptrs[p];
+      uint64_t val = (uint64_t)(uintptr_t)ptrs[p];
+      if (val == 0)
+        continue;
       uint64_t tag = val & TAG_MASK;
-
+      uint32_t payload = (uint32_t)(val & ~TAG_MASK);
       if (tag == TAG_AST) {
-        uint32_t idx = (uint32_t)(val & ~TAG_MASK);
-        ptrs[p] = (idx < node_count) ? &nodes[idx] : NULL;
+        ptrs[p] = (payload < node_count) ? (void *)&nodes[payload] : NULL;
       } else if (tag == TAG_TOK) {
-        uint32_t offset = (uint32_t)(val & ~TAG_MASK);
-        ptrs[p] = (void *)(source_base + offset);
+        ptrs[p] = (source_base && payload <= source_len)
+                      ? (void *)(source_base + payload)
+                      : NULL;
       } else if (tag == TAG_KWD) {
-        uint32_t idx = (uint32_t)(val & ~TAG_MASK);
-        ptrs[p] = (idx < typelistlen) ? (void *)typelist[idx] : NULL;
+        ptrs[p] = (payload < typelistlen) ? (void *)typelist[payload] : NULL;
+      } else if (tag == TAG_STR) {
+        ptrs[p] =
+            (strings && payload < str_count) ? (void *)strings[payload] : NULL;
       } else if (tag == TAG_NUL) {
         ptrs[p] = NULL;
       }
     }
-
-    // Special edge case logic intact
+    // Unnamed self parameter is intentionally NULL/4
     if (n->type == AST_PARAM && n->as.fn_param.id.start == NULL &&
         n->as.fn_param.id.len == 4) {
       n->as.fn_param.id.start = "self";
@@ -438,6 +701,13 @@ AstNode *cache_read_ast(Arena *arena, const char *cache_path,
 
   free(read_buffer);
   return &nodes[0];
+
+fail:
+  if (fp)
+    fclose(fp);
+  free(comp_buf);
+  free(read_buffer);
+  return NULL;
 }
 
 static inline uint32_t hash_token(uint32_t hash, Token tok) {
