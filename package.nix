@@ -1,10 +1,11 @@
-{ stdenv
-, lib
-, cmake
-, ninja
-, pkg-config
-, cmocka
-, stdlibSrc
+{
+  stdenv,
+  lib,
+  cmake,
+  ninja,
+  pkg-config,
+  cmocka,
+  stdlibSrc,
 }:
 
 stdenv.mkDerivation {
@@ -37,10 +38,10 @@ stdenv.mkDerivation {
     cp -r ${stdlibSrc}/* $out/lib/tereix/std/
   '';
 
-	meta = {
-		description = "The compiler for the Tereix language";
-		homepage = "https://github.com/ChaosTheChaotic/tereix";
-		license = lib.licenses.gpl3Plus;
-		mainProgram = "tereix";
-	};
+  meta = {
+    description = "The compiler for the Tereix language";
+    homepage = "https://github.com/ChaosTheChaotic/tereix";
+    license = lib.licenses.gpl3Plus;
+    mainProgram = "tereix";
+  };
 }

@@ -10,7 +10,11 @@
   };
 
   outputs =
-    { self, nixpkgs, tereix-stdlib }:
+    {
+      self,
+      nixpkgs,
+      tereix-stdlib,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -32,8 +36,8 @@
             gdb
             clang-tools
             valgrind
-						zstd
-						cmocka
+            zstd
+            cmocka
           ];
         };
       });
